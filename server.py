@@ -1,37 +1,54 @@
+import json
 import socket
 import threading
-import json
 
 HOST = '0.0.0.0'
 PORT = 50007
 
 clients = []
+clients_lock = threading.Lock()
 
-# Each client sends: {"type": "state"|"bullet"|"chat", ...}
+# Wire format: one JSON object per line ("\n"-delimited). The server is a dumb relay:
+# every valid line from one client is forwarded to all the others.
+
+
+def broadcast(sender, line):
+    with clients_lock:
+        targets = [c for c in clients if c is not sender]
+    for c in targets:
+        try:
+            c.sendall(line)
+        except OSError:
+            pass
+
 
 def handle_client(conn, addr):
     print(f"Client connected: {addr}")
-    while True:
-        try:
+    buffer = b''
+    try:
+        while True:
             data = conn.recv(4096)
             if not data:
                 break
-            try:
-                msg = json.loads(data.decode())
-            except Exception:
-                continue
-            # Broadcast to all other clients
-            for c in clients:
-                if c != conn:
-                    try:
-                        c.sendall(data)
-                    except Exception:
-                        pass
-        except Exception:
-            break
-    print(f"Client disconnected: {addr}")
-    clients.remove(conn)
-    conn.close()
+            buffer += data
+            while b'\n' in buffer:
+                line, buffer = buffer.split(b'\n', 1)
+                if not line.strip():
+                    continue
+                try:
+                    json.loads(line)
+                except ValueError:
+                    continue
+                broadcast(conn, line + b'\n')
+    except OSError:
+        pass
+    finally:
+        with clients_lock:
+            if conn in clients:
+                clients.remove(conn)
+        conn.close()
+        print(f"Client disconnected: {addr}")
+
 
 def main():
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -41,8 +58,14 @@ def main():
     print(f"Server listening on {HOST}:{PORT}")
     while True:
         conn, addr = s.accept()
-        clients.append(conn)
+        conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        with clients_lock:
+            clients.append(conn)
         threading.Thread(target=handle_client, args=(conn, addr), daemon=True).start()
 
+
 if __name__ == '__main__':
-    main() 
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\nServer stopped.")

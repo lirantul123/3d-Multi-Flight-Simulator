@@ -1,799 +1,896 @@
+import json
+import math
+import queue
+import random
+import socket
+import sys
+import threading
+import time
+
 import pygame
 from pygame.locals import *
 from OpenGL.GL import *
 from OpenGL.GLU import *
-import sys
-import math
-import random
-import socket
-import threading
-import json
-import time
-import queue
 
-# My modules
-from plane import Plane
-from environment import Environment
-from skybox import Skybox
-from camera import Camera
-from instruments import Instruments
-from utils import draw_text, draw_throttle, draw_compass, draw_health_bar, draw_hud_box, draw_rounded_box, draw_icon
 import sound
+from camera import Camera
+from environment import Environment, RUNWAY_Y
+from plane import Plane, Drone, GROUND_LEVEL, HIT_RADIUS
+from skybox import Skybox, HORIZON_COLOR
+from utils import (ACCENT, BAD, GOOD, TEXT, TEXT_ACCENT, TEXT_DIM, WARN, begin_2d, draw_bar, draw_circle, draw_cube,
+                   draw_health_bar, draw_reticle, draw_rounded_box, draw_text, draw_throttle, end_2d,
+                   health_color, lerp_angle, text_width, world_to_screen)
+
+WIDTH, HEIGHT = 1200, 800
+SERVER_PORT = 50007
 
 PLANE_OPTIONS = [
-    {
-        'name': 'Cessna 172',
-        'max_speed': 140, 'max_altitude': 14000, 'firepower': 1,
-        'color': (0.8, 0.8, 0.8)
-    },
-    {
-        'name': 'F-16',
-        'max_speed': 1500, 'max_altitude': 50000, 'firepower': 5,
-        'color': (0.7, 0.7, 0.9)
-    },
-    {
-        'name': 'Cyberpink',
-        'max_speed': 800, 'max_altitude': 30000, 'firepower': 3,
-        'color': (1.0, 0.4, 0.7)
-    }
+    {'name': 'Cessna 172', 'max_speed': 140, 'max_altitude': 14000, 'firepower': 1, 'color': (0.92, 0.92, 0.95)},
+    {'name': 'F-16', 'max_speed': 1500, 'max_altitude': 50000, 'firepower': 5, 'color': (0.55, 0.62, 0.74)},
+    {'name': 'Cyberpink', 'max_speed': 800, 'max_altitude': 30000, 'firepower': 3, 'color': (1.0, 0.36, 0.7)},
 ]
 
-selected_plane_idx = 0
-plane_selected = False
-player_name = ""
-player_id = 0
-lobby_entered = False
-other_players = {}
-network_thread = None
-network_running = False
-chat_messages = []
-chat_input = ""
-chat_active = False
-remote_bullets = []
-network_status = "Disconnected" # Can be: Disconnected, Connecting, Connected, Error
-scoreboard_active = False
-game_events = [] # A list of event messages
-event_feed_timers = {} # Tracks fade-out time for each message
-outgoing_messages = queue.Queue() # Thread-safe queue for sending messages
+STATE_MENU, STATE_PLAYING, STATE_PAUSED = 0, 1, 2
+RADAR_RANGE = 450.0
 
-settings = {
-    'callsign': '',
-    'server_ip': '127.0.0.1',
-    'plane_idx': 0,
-}
-settings_focus = 0  # 0: callsign, 1: server_ip, 2: plane, 3: start
-settings_active = True
-settings_error = ''
-pause_focus = 0 # 0: Resume, 1: Restart, 2: Main Menu
-server_ip = ''
 
-# Game States
-GAME_STATE_SETTINGS = 0
-GAME_STATE_PLAYING = 1
-GAME_STATE_PAUSED = 2
-game_state = GAME_STATE_SETTINGS
+class NoKeys:
+    def __getitem__(self, _):
+        return False
 
-def draw_pause_menu(display, focus):
-    # Semi-transparent overlay
-    glEnable(GL_BLEND)
-    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
-    glColor4f(0.1, 0.1, 0.2, 0.75)
-    glBegin(GL_QUADS)
-    glVertex2f(0, 0)
-    glVertex2f(display[0], 0)
-    glVertex2f(display[0], display[1])
-    glVertex2f(0, display[1])
-    glEnd()
-    glDisable(GL_BLEND)
 
-    # Menu box
-    box_w, box_h = 400, 280
-    box_x, box_y = display[0]//2 - box_w//2, display[1]//2 - box_h//2
-    draw_rounded_box(box_x, box_y, box_w, box_h, color=(0.12, 0.12, 0.12, 0.95))
-    draw_text(box_x + box_w//2 - 60, box_y + box_h - 60, 'PAUSED', font_size=42)
-    
-    options = ["Resume", "Restart Mission", "Return to Hangar"]
-    for i, option in enumerate(options):
-        y = box_y + box_h - 140 - i * 55
-        btn_w, btn_h = 280, 45
-        btn_x = box_x + box_w//2 - btn_w//2
-        
-        is_focused = i == focus
-        btn_color = (0.4, 0.8, 0.4, 0.9) if is_focused else (0.25, 0.25, 0.25, 0.8)
-        
-        draw_rounded_box(btn_x, y, btn_w, btn_h, color=btn_color)
-        
-        text_color = (255, 255, 0) if is_focused else (220, 220, 220)
-        draw_text(btn_x + btn_w//2 - len(option)*6, y + 15, option, font_size=24) #, color=text_color)
+class Network:
+    """TCP client. Messages are newline-delimited JSON. All parsing happens on a worker thread;
+    the game thread only ever touches the thread-safe queues."""
 
-def draw_minimap(player, dummies, ai_plane, other_players, display):
-    # Player-up Circular Radar
-    map_size = 80 
-    map_x = display[0] - map_size - 25
-    map_y = display[1] - map_size - 25
-    
-    # Draw background circle
-    glEnable(GL_BLEND)
-    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
-    glColor4f(0.1, 0.1, 0.15, 0.75)
-    glBegin(GL_TRIANGLE_FAN)
-    glVertex2f(map_x, map_y)
-    for i in range(121):
-        angle = i * (2 * math.pi / 120)
-        glVertex2f(map_x + math.cos(angle) * map_size, map_y + math.sin(angle) * map_size)
-    glEnd()
+    def __init__(self):
+        self.status = 'Offline'
+        self.running = False
+        self.thread = None
+        self.outgoing = queue.Queue()
+        self.incoming = queue.Queue()
 
-    # Draw player's heading line and range rings
-    player_heading_rad = -math.radians(player.yaw) # Invert for screen coords
-    
-    glPushMatrix()
-    glTranslatef(map_x, map_y, 0)
-    glRotatef(player.yaw, 0, 0, 1) # Rotate the whole radar view
-    
-    # Draw range rings
-    glColor4f(0.3, 0.7, 0.3, 0.3)
-    for r in [0.25, 0.5, 0.75, 1.0]:
-        glBegin(GL_LINE_LOOP)
-        for i in range(60):
-            angle = i * (2 * math.pi / 59)
-            glVertex2f(math.cos(angle) * map_size * r, math.sin(angle) * map_size * r)
-        glEnd()
+    @property
+    def connected(self):
+        return self.status == 'Online'
 
-    # Draw crosshairs
-    glBegin(GL_LINES)
-    glVertex2f(-map_size, 0)
-    glVertex2f(map_size, 0)
-    glVertex2f(0, -map_size)
-    glVertex2f(0, map_size)
-    glEnd()
-    glPopMatrix()
-    
-    # Draw player icon (static, points up)
-    glColor3f(1.0, 1.0, 0.2)
-    glBegin(GL_TRIANGLES)
-    glVertex2f(map_x, map_y + 8)
-    glVertex2f(map_x - 5, map_y - 5)
-    glVertex2f(map_x + 5, map_y - 5)
-    glEnd()
+    def start(self, host, snapshot_fn):
+        self.stop()
+        self.running = True
+        self.status = 'Connecting...'
+        self.thread = threading.Thread(target=self._loop, args=(host, snapshot_fn), daemon=True)
+        self.thread.start()
 
-    scale = 0.05
-    
-    # Function to draw a rotated target
-    def draw_target(px, py, pz, pyaw, tx, ty, tz, tyaw, color, is_arrow=False):
-        # Calculate vector from player to target
-        dx_world = tx - px
-        dz_world = tz - pz
-
-        # Rotate vector by player's yaw to get map coordinates
-        yaw_rad = math.radians(pyaw)
-        dx_map = (dx_world * math.cos(yaw_rad) + dz_world * math.sin(yaw_rad)) * scale
-        dz_map = (-dx_world * math.sin(yaw_rad) + dz_world * math.cos(yaw_rad)) * scale
-
-        dist = math.sqrt(dx_map**2 + dz_map**2)
-
-        if dist < map_size:
-            glPushMatrix()
-            glTranslatef(map_x + dx_map, map_y + dz_map, 0)
-            relative_yaw = tyaw - pyaw
-            glRotatef(-relative_yaw, 0, 0, 1)
-            
-            glColor3f(*color)
-            if is_arrow:
-                glBegin(GL_TRIANGLES)
-                glVertex2f(0, 5)
-                glVertex2f(-3, -3)
-                glVertex2f(3, -3)
-                glEnd()
-            else:
-                glPointSize(5)
-                glBegin(GL_POINTS)
-                glVertex2f(0, 0)
-                glEnd()
-            glPopMatrix()
-
-    # Draw entities
-    for d in dummies:
-        if d.health > 0:
-            draw_target(player.x, player.y, player.z, player.yaw, d.x, d.y, d.z, d.yaw, (0.2, 0.6, 1.0))
-
-    for p_id, p_data in other_players.items():
-        if p_data.get('health', 100) > 0:
-            draw_target(player.x, player.y, player.z, player.yaw, p_data['x'], p_data['y'], p_data['z'], p_data['yaw'], (0.2, 1.0, 0.6))
-
-    if ai_plane.health > 0:
-        draw_target(player.x, player.y, player.z, player.yaw, ai_plane.x, ai_plane.y, ai_plane.z, ai_plane.yaw, (1.0, 0.2, 0.2), is_arrow=True)
-    
-    glDisable(GL_BLEND)
-
-def network_loop(player, player_name, player_id, server_ip):
-    global other_players, network_running, remote_bullets, chat_messages, network_status, outgoing_messages
-    network_status = "Connecting..."
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    try:
-        s.connect((server_ip, 50007))
-        network_status = "Connected"
-    except Exception as e:
-        print(f"Could not connect to server: {e}")
-        network_status = f"Error: {e}"
-        return
-    
-    network_running = True
-    
-    # Add a welcome message
-    outgoing_messages.put(json.dumps({'type': 'chat', 'name': 'System', 'text': f'{player_name} has joined the lobby.'}))
-
-    while network_running:
-        # Send our state and any queued messages
-        try:
-            # Send player state
-            state_msg = {
-                'type': 'state', 'player_id': player_id, 'name': player_name,
-                'x': player.x, 'y': player.y, 'z': player.z,
-                'yaw': player.yaw, 'pitch': player.pitch, 'roll': player.roll,
-                'health': player.health
-            }
-            s.sendall(json.dumps(state_msg).encode())
-
-            # Send other queued messages (chat, bullets)
-            while not outgoing_messages.empty():
-                msg_to_send = outgoing_messages.get_nowait()
-                s.sendall(msg_to_send.encode())
-
-        except Exception as e:
-            print(f"Send error: {e}")
-            break
-
-        # Receive others
-        try:
-            s.settimeout(0.05)
-            data = s.recv(4096)
-            if data:
+    def stop(self):
+        self.running = False
+        if self.thread:
+            self.thread.join(timeout=1.5)
+        self.thread = None
+        self.status = 'Offline'
+        for q in (self.outgoing, self.incoming):
+            while not q.empty():
                 try:
-                    msg = json.loads(data.decode())
-                    if msg['type'] == 'state' and msg['player_id'] != player_id:
-                        other_players[msg['player_id']] = msg
-                    elif msg['type'] == 'bullet' and msg['player_id'] != player_id:
-                        remote_bullets.append(msg)
-                    elif msg['type'] == 'chat' and msg.get('name') != player_name:
-                        chat_messages.append((msg['name'], msg['text']))
-                        if len(chat_messages) > 8:
-                            chat_messages.pop(0)
-                    elif msg['type'] == 'hit' and msg['target_id'] == player_id:
-                        player.health -= msg['damage']
-                        add_game_event(f"You were hit by {msg['attacker_name']}!")
-                    elif msg['type'] == 'kill':
-                        add_game_event(f"{msg['killer_name']} shot down {msg['victim_name']}.")
-                        if msg['killer_name'] == player_name:
-                            score += 10
-                except Exception:
-                    pass
-        except socket.timeout:
-            pass
-        except Exception:
-            break
-    network_status = "Disconnected"
-    s.close()
-    network_running = False
+                    q.get_nowait()
+                except queue.Empty:
+                    break
 
-def draw_scoreboard(players, display, score, player):
-    box_w, box_h = 500, 300
-    box_x, box_y = display[0]//2 - box_w//2, display[1]//2 - box_h//2
-    draw_rounded_box(box_x, box_y, box_w, box_h, color=(0.1, 0.1, 0.1, 0.9))
-    draw_text(box_x + 20, box_y + box_h - 40, "Scoreboard", font_size=32)
-    
-    # Headers
-    draw_text(box_x + 30, box_y + box_h - 80, "Player", font_size=22)
-    draw_text(box_x + 250, box_y + box_h - 80, "Score", font_size=22)
-    draw_text(box_x + 380, box_y + box_h - 80, "Deaths", font_size=22)
+    def send(self, msg):
+        if self.connected:
+            self.outgoing.put(msg)
 
-    # Player data (add local player to list for display)
-    all_players = list(players.values())
-    all_players.append({'name': player_name, 'score': score, 'deaths': player.deaths}) # Add self
-    
-    for i, p in enumerate(all_players):
-        y = box_y + box_h - 120 - i * 30
-        draw_text(box_x + 30, y, p['name'], font_size=20)
-        draw_text(box_x + 250, y, str(p.get('score', 0)), font_size=20)
-        draw_text(box_x + 380, y, str(p.get('deaths', 0)), font_size=20)
+    def _loop(self, host, snapshot_fn):
+        try:
+            sock = socket.create_connection((host, SERVER_PORT), timeout=3)
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError as e:
+            if self.running:
+                self.status = f'No server at {host} (solo mode)'
+            print(f"Could not connect to server: {e}")
+            self.running = False
+            return
+        self.status = 'Online'
+        buffer = b''
+        last_state = 0.0
+        try:
+            while self.running:
+                now = time.time()
+                if now - last_state >= 0.05:
+                    self._send(sock, snapshot_fn())
+                    last_state = now
+                while not self.outgoing.empty():
+                    self._send(sock, self.outgoing.get_nowait())
+                sock.settimeout(0.03)
+                try:
+                    data = sock.recv(8192)
+                    if not data:
+                        break
+                    buffer += data
+                except socket.timeout:
+                    continue
+                while b'\n' in buffer:
+                    line, buffer = buffer.split(b'\n', 1)
+                    try:
+                        self.incoming.put(json.loads(line))
+                    except ValueError:
+                        pass
+        except OSError as e:
+            print(f"Network error: {e}")
+        finally:
+            sock.close()
+            if self.running:
+                self.status = 'Connection lost (solo mode)'
+            self.running = False
 
-def add_game_event(text):
-    event_id = time.time()
-    game_events.append({'id': event_id, 'text': text})
-    event_feed_timers[event_id] = 5 # seconds to display
+    @staticmethod
+    def _send(sock, msg):
+        sock.sendall(json.dumps(msg).encode() + b'\n')
 
-def draw_event_feed(display):
-    y = display[1] - 200
-    for event in reversed(game_events[-5:]): # Show last 5 events
-        event_id = event['id']
-        if event_id in event_feed_timers:
-            remaining = event_feed_timers[event_id]
-            alpha = max(0, min(1, remaining / 2.0)) # Fade out over last 2 seconds
-            if alpha > 0:
-                draw_text(display[0] - 350, y, event['text'], font_size=18)
-                y -= 25
 
-def draw_chat_ui(display, history, current_input, is_active):
-    box_x, box_y = 20, 200
-    box_w, box_h = 400, 200
-    
-    # Draw chat history box
-    draw_rounded_box(box_x, box_y, box_w, box_h, color=(0.1, 0.1, 0.1, 0.5 if not is_active else 0.8))
-    
-    y = box_y + box_h - 30
-    for name, text in reversed(history[-8:]):
-        full_text = f"<{name}> {text}"
-        color = (255, 255, 0) if name == "System" else (255, 255, 255)
-        draw_text(box_x + 10, y, full_text, font_size=18)
-        y -= 22
+class Game:
+    def __init__(self):
+        pygame.init()
+        sound.load_sounds()
+        try:
+            pygame.display.gl_set_attribute(pygame.GL_MULTISAMPLEBUFFERS, 1)
+            pygame.display.gl_set_attribute(pygame.GL_MULTISAMPLESAMPLES, 4)
+            pygame.display.set_mode((WIDTH, HEIGHT), DOUBLEBUF | OPENGL)
+        except pygame.error:
+            pygame.display.gl_set_attribute(pygame.GL_MULTISAMPLEBUFFERS, 0)
+            pygame.display.gl_set_attribute(pygame.GL_MULTISAMPLESAMPLES, 0)
+            pygame.display.set_mode((WIDTH, HEIGHT), DOUBLEBUF | OPENGL)
+        pygame.display.set_caption("Multiplayer Flight Simulator")
+        self.setup_gl()
 
-    # Draw input box when active
-    if is_active:
-        draw_rounded_box(box_x, box_y - 40, box_w, 35, color=(0.2, 0.2, 0.2, 0.9))
-        input_display = "> " + current_input + "_"
-        draw_text(box_x + 10, box_y - 30, input_display, font_size=20)
+        self.clock = pygame.time.Clock()
+        self.net = Network()
+        self.state = STATE_MENU
+        self.running = True
 
-def draw_fuel_gauge(x, y, w, h, fuel_level):
-    # Draw background
-    draw_rounded_box(x, y, w, h, color=(0.1, 0.1, 0.1, 0.8))
-    
-    # Draw fuel bar
-    bar_w = w - 10
-    bar_h = h - 20
-    bar_x = x + 5
-    bar_y = y + 10
-    
-    fuel_width = bar_w * (fuel_level / 100.0)
-    
-    # Fuel color (green to red)
-    fuel_color = (1.0 - (fuel_level/100.0), fuel_level/100.0, 0.1, 0.9)
-    
-    # Draw the current fuel level
-    glEnable(GL_BLEND)
-    glColor4f(*fuel_color)
-    glBegin(GL_QUADS)
-    glVertex2f(bar_x, bar_y)
-    glVertex2f(bar_x + fuel_width, bar_y)
-    glVertex2f(bar_x + fuel_width, bar_y + bar_h)
-    glVertex2f(bar_x, bar_y + bar_h)
-    glEnd()
-    
-    # Draw text "FUEL"
-    draw_text(x + w / 2 - 20, y + h - 15, "FUEL", font_size=18)
-    glDisable(GL_BLEND)
+        self.settings = {'callsign': f"Pilot{random.randint(100, 999)}", 'server_ip': '127.0.0.1', 'plane_idx': 0}
+        self.focus = 0
+        self.menu_error = ''
+        self.pause_focus = 0
+        self.hit_rects = {}
 
-def main():
-    global selected_plane_idx, plane_selected, player_name, player_id, lobby_entered, other_players, network_thread, network_running, chat_messages, chat_input, chat_active, remote_bullets, settings, settings_focus, settings_active, settings_error, server_ip, pause_focus, network_status, scoreboard_active, game_state, outgoing_messages
-    pygame.init()
-    sound.load_sounds()
+        self.player = Plane(0, GROUND_LEVEL, 120)
+        self.player_name = ''
+        self.player_id = 0
+        self.drones = self.make_drones()
+        self.remote = {}
+        self.remote_bullets = []
+        self.score = 0
+        self.chat = []
+        self.chat_input = ''
+        self.chat_active = False
+        self.events = []
+        self.last_attacker = (None, 0.0)
+        self.has_flown = False
 
-    display = (1200, 800)
-    pygame.display.set_mode(display, DOUBLEBUF | OPENGL)
-    pygame.display.set_caption("Flight Simulator")
+        self.env = Environment()
+        self.env.runways.append(([0, RUNWAY_Y, 0], [14, 300], 0))
+        self.env.generate_scenery([0, 0, 0])
+        self.skybox = Skybox()
+        self.camera = Camera(self.player)
 
-    glEnable(GL_DEPTH_TEST)
-    glEnable(GL_LIGHTING)
-    glEnable(GL_LIGHT0)
-    glEnable(GL_COLOR_MATERIAL)
-    glColorMaterial(GL_FRONT_AND_BACK, GL_AMBIENT_AND_DIFFUSE)
-    glLightfv(GL_LIGHT0, GL_POSITION, [0, 5, 5, 1])
+        sound.play_engine(volume=0.1)
+        sound.play_wind(volume=0.0)
+        sound.stop_wind()
 
-    player = Plane(0, 0.6, 0, plane_id=0)
-    dummies = [
-        Plane(10, 0.6, -20, plane_id=1),
-        Plane(-12, 0.6, -25, plane_id=2),
-        Plane(5, 0.6, -35, plane_id=3)
-    ]
-    ai_plane = Plane(0, 0.6, -40, plane_id=99)
-    ai_direction = 1  # 1 for right, -1 for left
-    ai_dodge_timer = 0
-    score = 0
-    
-    game_state = GAME_STATE_SETTINGS # Start in settings
-    
-    game_environment = Environment()
-    skybox = Skybox()
-    camera = Camera(player)
-    instruments = Instruments(display[0]/2 - (75 * 1.5 + 5), 10, 75)
+    # ------------------------------------------------------------------ setup
+    def setup_gl(self):
+        glClearColor(*HORIZON_COLOR, 1.0)
+        glEnable(GL_DEPTH_TEST)
+        glEnable(GL_LIGHTING)
+        glEnable(GL_LIGHT0)
+        glEnable(GL_COLOR_MATERIAL)
+        glColorMaterial(GL_FRONT_AND_BACK, GL_AMBIENT_AND_DIFFUSE)
+        glLightModeli(GL_LIGHT_MODEL_TWO_SIDE, GL_TRUE)
+        glEnable(GL_NORMALIZE)
+        glShadeModel(GL_SMOOTH)
+        glEnable(GL_FOG)
+        glFogi(GL_FOG_MODE, GL_LINEAR)
+        glFogfv(GL_FOG_COLOR, (*HORIZON_COLOR, 1.0))
+        glFogf(GL_FOG_START, 170.0)
+        glFogf(GL_FOG_END, 440.0)
+        glEnable(GL_LINE_SMOOTH)
+        glHint(GL_LINE_SMOOTH_HINT, GL_NICEST)
 
-    game_environment.runways.append(([0, 0.1, 0], [10, 200], 0))
-    game_environment.generate_scenery([0,0,0], mountain_count=20, tree_count=100)
-    
-    sound.play_engine(volume=0.3)
-    sound.play_wind(volume=0.0)
+    def make_drones(self):
+        specs = [
+            dict(cx=0, cz=-260, radius=80, altitude=45, speed=0.9, phase=0.0, color=(0.3, 0.6, 1.0), pid=1, cw=True, reward=1),
+            dict(cx=0, cz=-260, radius=130, altitude=70, speed=1.0, phase=2.1, color=(0.3, 0.85, 1.0), pid=2, cw=False, reward=1),
+            dict(cx=70, cz=-420, radius=60, altitude=35, speed=0.8, phase=4.0, color=(0.45, 0.55, 1.0), pid=3, cw=True, reward=1),
+            dict(cx=0, cz=-150, radius=190, altitude=60, speed=1.6, phase=1.0, color=(1.0, 0.25, 0.25), pid=99, cw=True, reward=2),
+        ]
+        drones = []
+        for s in specs:
+            d = Drone(s['cx'], s['cz'], s['radius'], s['altitude'], s['speed'], s['phase'], s['color'], s['pid'], s['cw'])
+            d.reward = s['reward']
+            drones.append(d)
+        return drones
 
-    clock = pygame.time.Clock()
-    running = True
+    # ------------------------------------------------------------------ session control
+    def start_game(self):
+        name = self.settings['callsign'].strip()
+        if not name:
+            self.menu_error = 'Enter a callsign.'
+            self.focus = 0
+            return
+        self.menu_error = ''
+        self.player_name = name
+        self.player_id = random.randint(1000, 9999)
+        self.player.player_id = self.player_id
+        self.player.initial_pos = (random.uniform(-3, 3), GROUND_LEVEL, 120)
+        self.player.set_properties_from_selection(PLANE_OPTIONS[self.settings['plane_idx']])
+        self.reset_session()
+        self.state = STATE_PLAYING
 
-    while running:
-        # --- Event Loop ---
-        events = pygame.event.get()
-        for event in events:
-            if event.type == pygame.QUIT:
-                network_running = False
-                running = False
+        host = self.settings['server_ip'].strip()
+        if host:
+            self.net.start(host, self.snapshot)
+        else:
+            self.net.status = 'Offline'
 
-        # --- State-based Logic ---
-        if game_state == GAME_STATE_SETTINGS:
-            # Settings Screen Logic
-            for event in events:
-                if event.type == pygame.KEYDOWN:
-                    if event.key == pygame.K_TAB:
-                        settings_focus = (settings_focus + 1) % 4
-                    elif event.key == pygame.K_UP:
-                        if settings_focus == 2:
-                            settings['plane_idx'] = (settings['plane_idx'] - 1) % len(PLANE_OPTIONS)
-                    elif event.key == pygame.K_DOWN:
-                        if settings_focus == 2:
-                            settings['plane_idx'] = (settings['plane_idx'] + 1) % len(PLANE_OPTIONS)
-                    elif event.key == pygame.K_RETURN:
-                        if settings_focus == 3: # Start button
-                            if not settings['callsign']:
-                                settings_error = 'Enter a callsign.'
-                            elif not settings['server_ip']:
-                                settings_error = 'Enter server IP.'
-                            else:
-                                player_name = settings['callsign']
-                                selected_plane_idx = settings['plane_idx']
-                                server_ip = settings['server_ip']
-                                
-                                # Reset the existing player and apply new properties
-                                player.reset()
-                                player.set_properties_from_selection(PLANE_OPTIONS[selected_plane_idx])
+    def reset_session(self):
+        self.player.reset()
+        self.player.deaths = 0
+        for d in self.drones:
+            d.reset()
+        self.score = 0
+        self.events.clear()
+        self.remote_bullets.clear()
+        self.has_flown = False
+        self.camera.snap()
 
-                                game_state = GAME_STATE_PLAYING
-                                lobby_entered = True
-                                settings_error = ''
+    def return_to_menu(self):
+        self.net.stop()
+        self.remote.clear()
+        self.state = STATE_MENU
+        self.chat_active = False
+        self.player.reset()
+        self.camera.snap()
 
-                                # Start network thread if not already running
-                                if not network_running:
-                                    player_id = random.randint(1000, 9999)
-                                    player.player_id = player_id
-                                    network_thread = threading.Thread(target=network_loop, args=(player, player_name, player_id, server_ip), daemon=True)
-                                    network_thread.start()
-                        else:
-                            settings_focus = (settings_focus + 1) % 4
-                    elif event.key == pygame.K_BACKSPACE:
-                        if settings_focus == 0:
-                            settings['callsign'] = settings['callsign'][:-1]
-                        elif settings_focus == 1:
-                            settings['server_ip'] = settings['server_ip'][:-1]
-                    elif event.unicode.isprintable():
-                        if settings_focus == 0 and len(settings['callsign']) < 16:
-                            settings['callsign'] += event.unicode
-                        elif settings_focus == 1 and len(settings['server_ip']) < 32:
-                            settings['server_ip'] += event.unicode
-        
-        elif game_state == GAME_STATE_PAUSED:
-            # Pause Menu Logic
-            for event in events:
-                if event.type == pygame.KEYDOWN:
-                    if event.key == pygame.K_ESCAPE:
-                        game_state = GAME_STATE_PLAYING
-                    elif event.key == pygame.K_DOWN:
-                        pause_focus = (pause_focus + 1) % 3
-                    elif event.key == pygame.K_UP:
-                        pause_focus = (pause_focus - 1 + 3) % 3 # Correct modulo for negative numbers
-                    elif event.key == pygame.K_RETURN:
-                        if pause_focus == 0: # Resume
-                            game_state = GAME_STATE_PLAYING
-                        elif pause_focus == 1: # Restart
-                            player.respawn()
-                            for d in dummies: d.respawn()
-                            ai_plane.respawn()
-                            score = 0
-                            game_state = GAME_STATE_PLAYING
-                        elif pause_focus == 2: # Main Menu
-                            network_running = False
-                            if network_thread:
-                                network_thread.join()
-                            network_thread = None
-                            other_players = {}
-                            game_state = GAME_STATE_SETTINGS
-                            lobby_entered = False
-                            player.reset()
-                            for d in dummies: d.reset()
-                            ai_plane.reset()
-                            score = 0
-        
-        elif game_state == GAME_STATE_PLAYING:
-            # --- Chat Input Logic ---
-            if chat_active:
-                for event in events:
-                    if event.type == pygame.KEYDOWN:
-                        if event.key == pygame.K_RETURN:
-                            if chat_input:
-                                # Add to local history immediately for responsiveness
-                                chat_messages.append((player_name, chat_input))
-                                if len(chat_messages) > 8:
-                                    chat_messages.pop(0)
+    # ------------------------------------------------------------------ networking helpers
+    def snapshot(self):
+        p = self.player
+        return {
+            'type': 'state', 'player_id': self.player_id, 'name': self.player_name,
+            'x': p.x, 'y': p.y, 'z': p.z, 'yaw': p.yaw, 'pitch': p.pitch, 'roll': p.roll,
+            'health': p.health, 'color': list(p.color), 'score': self.score, 'deaths': p.deaths,
+            'thrust': p.thrust_level,
+        }
 
-                                # Queue chat message to be sent by network thread
-                                msg = json.dumps({'type': 'chat', 'name': player_name, 'text': chat_input})
-                                outgoing_messages.put(msg)
-                                chat_input = ""
-                            chat_active = False # Deactivate chat on send or empty send
-                        elif event.key == pygame.K_ESCAPE:
-                            chat_active = False
-                            chat_input = ""
-                        elif event.key == pygame.K_BACKSPACE:
-                            chat_input = chat_input[:-1]
-                        elif event.unicode.isprintable() and len(chat_input) < 60:
-                            chat_input += event.unicode
-            else: # Regular Gameplay Key Presses
-                for event in events:
-                    if event.type == pygame.KEYDOWN:
-                        if event.key == pygame.K_ESCAPE:
-                            game_state = GAME_STATE_PAUSED
-                            pause_focus = 0
-                        elif event.key == pygame.K_t:
-                            chat_active = True
-                            chat_input = ""
-                        elif event.key == pygame.K_c:
-                            camera.cycle_mode()
-                        elif event.key == pygame.K_TAB:
-                            scoreboard_active = not scoreboard_active
+    def add_event(self, text):
+        self.events.append((text, time.time()))
+        self.events = self.events[-6:]
 
-        # --- Continuous Key Presses (outside event loop) ---
-        if game_state == GAME_STATE_PLAYING and not chat_active:
-            keys = pygame.key.get_pressed()
-            player.handle_input(keys)
-        
-        # --- Game Logic Update ---
-        game_environment.update([player.x, player.y, player.z])
-        if game_state == GAME_STATE_PLAYING:
-            # Score logic for dummies
-            for d in dummies:
-                prev_health = d.health
-                if d.health > 0:
-                    d.update([player])
+    def add_chat(self, name, text):
+        self.chat.append({'name': name, 'text': text, 't': time.time()})
+        self.chat = self.chat[-30:]
+
+    def process_network(self):
+        now = time.time()
+        while True:
+            try:
+                msg = self.net.incoming.get_nowait()
+            except queue.Empty:
+                break
+            kind = msg.get('type')
+            pid = msg.get('player_id')
+            if kind == 'state' and pid != self.player_id:
+                rp = self.remote.get(pid)
+                if rp is None:
+                    ghost = Plane(msg['x'], msg['y'], msg['z'], plane_id=pid)
+                    ghost.x, ghost.y, ghost.z = msg['x'], msg['y'], msg['z']
+                    rp = self.remote[pid] = {'plane': ghost}
+                    self.add_event(f"{msg.get('name', 'Pilot')} joined")
+                rp.update(msg=msg, seen=now, name=msg.get('name', 'Pilot'))
+                ghost = rp['plane']
+                ghost.color = tuple(msg.get('color', (0.3, 1.0, 0.3)))
+                ghost.health = msg.get('health', 100)
+                ghost.thrust_level = msg.get('thrust', 0.5)
+                ghost.is_airborne = True
+            elif kind == 'bullet' and pid != self.player_id:
+                msg['life'] = 60
+                msg['speed'] = 5.0
+                self.remote_bullets.append(msg)
+            elif kind == 'chat' and msg.get('name') != self.player_name:
+                self.add_chat(msg.get('name', '?'), msg.get('text', ''))
+            elif kind == 'hit' and msg.get('target_id') == self.player_id and self.player.health > 0:
+                self.player.health -= msg.get('damage', 10)
+                self.last_attacker = (msg.get('attacker_name'), now)
+            elif kind == 'kill':
+                self.add_event(f"{msg.get('killer_name')} shot down {msg.get('victim_name')}")
+                if msg.get('killer_name') == self.player_name:
+                    self.score += 10
+            elif kind == 'event':
+                self.add_event(msg.get('text', ''))
+
+    def update_remote(self):
+        now = time.time()
+        for pid in list(self.remote):
+            rp = self.remote[pid]
+            if now - rp['seen'] > 4:
+                self.add_event(f"{rp['name']} left")
+                del self.remote[pid]
+                continue
+            g, m = rp['plane'], rp['msg']
+            for axis in 'xyz':
+                setattr(g, axis, getattr(g, axis) + (m[axis] - getattr(g, axis)) * 0.35)
+            g.yaw = lerp_angle(g.yaw, m['yaw'], 0.35)
+            g.pitch += (m['pitch'] - g.pitch) * 0.35
+            g.roll += (m['roll'] - g.roll) * 0.35
+            g.propeller_angle = (g.propeller_angle + 30) % 360
+
+        live = []
+        for b in self.remote_bullets:
+            yaw, pitch = math.radians(b['yaw']), math.radians(b['pitch'])
+            b['x'] += b['speed'] * math.sin(yaw) * math.cos(pitch)
+            b['y'] += b['speed'] * math.sin(pitch)
+            b['z'] -= b['speed'] * math.cos(yaw) * math.cos(pitch)
+            b['life'] -= 1
+            if b['life'] > 0:
+                live.append(b)
+        self.remote_bullets = live
+
+    # ------------------------------------------------------------------ events
+    def handle_events(self):
+        for event in pygame.event.get():
+            if event.type == QUIT:
+                self.running = False
+            elif event.type == MOUSEBUTTONDOWN and event.button == 1:
+                self.on_click(event.pos[0], HEIGHT - event.pos[1])
+            elif event.type == KEYDOWN:
+                if self.state == STATE_MENU:
+                    self.menu_key(event)
+                elif self.state == STATE_PAUSED:
+                    self.pause_key(event)
                 else:
-                    d.update_destroyed()
-                if prev_health > 0 and d.health <= 0:
-                    score += 1
-                    add_game_event(f"{player_name} shot down a dummy plane.")
-            
-            # AI plane logic
-            prev_ai_health = ai_plane.health
-            if ai_plane.health > 0:
-                dz = ai_plane.z - player.z
-                if abs(dz) < 15:
-                    ai_plane.z -= 0.3
-                elif abs(dz) > 30:
-                    ai_plane.z += 0.2
-                
-                if ai_dodge_timer > 0:
-                    ai_plane.x += ai_direction * 0.7
-                    ai_dodge_timer -= 1
-                else:
-                    if abs(ai_plane.x - player.x) < 2 and random.random() < 0.1:
-                        ai_direction = 1 if ai_plane.x < player.x else -1
-                        ai_dodge_timer = random.randint(10, 20)
-                    else:
-                        if random.random() < 0.02:
-                            ai_direction *= -1
-                        ai_plane.x += ai_direction * 0.2
-                ai_plane.update([player])
+                    self.play_key(event)
+
+    def on_click(self, x, y):
+        for name, (rx, ry, rw, rh) in self.hit_rects.items():
+            if rx <= x <= rx + rw and ry <= y <= ry + rh:
+                self.activate(name)
+                return
+
+    def activate(self, name):
+        if self.state == STATE_MENU:
+            if name == 'callsign':
+                self.focus = 0
+            elif name == 'server':
+                self.focus = 1
+            elif name.startswith('plane'):
+                self.settings['plane_idx'] = int(name[5:])
+                self.focus = 2
+            elif name == 'start':
+                self.start_game()
+        elif self.state == STATE_PAUSED and name.startswith('pause'):
+            self.pause_focus = int(name[5:])
+            self.pause_select()
+
+    def menu_key(self, event):
+        key = event.key
+        if key == K_TAB:
+            self.focus = (self.focus + (-1 if event.mod & KMOD_SHIFT else 1)) % 4
+        elif key == K_UP:
+            self.focus = (self.focus - 1) % 4
+        elif key == K_DOWN:
+            self.focus = (self.focus + 1) % 4
+        elif key in (K_LEFT, K_RIGHT) and self.focus == 2:
+            step = 1 if key == K_RIGHT else -1
+            self.settings['plane_idx'] = (self.settings['plane_idx'] + step) % len(PLANE_OPTIONS)
+        elif key in (K_RETURN, K_KP_ENTER):
+            if self.focus == 3:
+                self.start_game()
             else:
-                ai_plane.update_destroyed()
+                self.focus = (self.focus + 1) % 4
+        elif key == K_BACKSPACE:
+            field = 'callsign' if self.focus == 0 else 'server_ip' if self.focus == 1 else None
+            if field:
+                self.settings[field] = self.settings[field][:-1]
+        elif event.unicode and event.unicode.isprintable():
+            if self.focus == 0 and len(self.settings['callsign']) < 16:
+                self.settings['callsign'] += event.unicode
+            elif self.focus == 1 and len(self.settings['server_ip']) < 40:
+                self.settings['server_ip'] += event.unicode
 
-            if prev_ai_health > 0 and ai_plane.health <= 0:
-                score += 2
-            
-            player.update(dummies + [ai_plane])
-            
-            # --- Sound Updates ---
-            # Engine Volume
-            base_volume = 0.2
-            thrust_volume = (1.0 - base_volume) * player.thrust_level
-            sound.set_engine_volume(base_volume + thrust_volume)
+    def pause_key(self, event):
+        if event.key == K_ESCAPE:
+            self.state = STATE_PLAYING
+        elif event.key == K_DOWN:
+            self.pause_focus = (self.pause_focus + 1) % 3
+        elif event.key == K_UP:
+            self.pause_focus = (self.pause_focus - 1) % 3
+        elif event.key in (K_RETURN, K_KP_ENTER):
+            self.pause_select()
 
-            # Wind and Ground Sounds
-            if player.is_airborne:
-                sound.stop_wind()
-                # Make wind volume proportional to airspeed
-                wind_volume = min(1.0, player.velocity / 2.0) # Normalize
-                sound.set_wind_volume(wind_volume)
-            else: # On the ground
-                sound.stop_wind()
-                # Make ground rolling volume proportional to speed
-                if player.velocity > 0.1:
-                    if sound.channels.get('ground') and not sound.channels['ground'].get_busy():
-                         sound.play_ground()
-                    ground_volume = min(1.0, player.velocity / 1.0) # Normalize
+    def pause_select(self):
+        if self.pause_focus == 0:
+            self.state = STATE_PLAYING
+        elif self.pause_focus == 1:
+            self.reset_session()
+            self.state = STATE_PLAYING
+        else:
+            self.return_to_menu()
 
-        # --- Drawing ---
+    def play_key(self, event):
+        if self.chat_active:
+            if event.key in (K_RETURN, K_KP_ENTER):
+                text = self.chat_input.strip()
+                if text:
+                    self.add_chat(self.player_name, text)
+                    self.net.send({'type': 'chat', 'name': self.player_name, 'text': text})
+                self.chat_input = ''
+                self.chat_active = False
+            elif event.key == K_ESCAPE:
+                self.chat_input = ''
+                self.chat_active = False
+            elif event.key == K_BACKSPACE:
+                self.chat_input = self.chat_input[:-1]
+            elif event.unicode and event.unicode.isprintable() and len(self.chat_input) < 60:
+                self.chat_input += event.unicode
+            return
+        if event.key == K_ESCAPE:
+            self.state = STATE_PAUSED
+            self.pause_focus = 0
+        elif event.key == K_t:
+            self.chat_active = True
+            self.chat_input = ''
+        elif event.key == K_c:
+            self.camera.cycle_mode()
+
+    # ------------------------------------------------------------------ simulation
+    def update(self):
+        keys = pygame.key.get_pressed()
+        p = self.player
+
+        if self.state == STATE_MENU:
+            p.propeller_angle = (p.propeller_angle + 8) % 360
+            p.color = PLANE_OPTIONS[self.settings['plane_idx']]['color']
+            for d in self.drones:
+                d.update()
+            sound.set_engine_volume(0.06)
+            return
+        if self.state != STATE_PLAYING:
+            return
+
+        self.process_network()
+        was_alive = p.health > 0
+        drone_health = [d.health for d in self.drones]
+
+        p.handle_input(NoKeys() if self.chat_active else keys)
+        self.env.update([p.x, p.y, p.z])
+        p.update(self.drones)
+        for d, before in zip(self.drones, drone_health):
+            d.update()
+            if before > 0 and d.health <= 0:
+                self.score += d.reward
+                self.add_event(f"{self.player_name} shot down a {'bandit' if d.reward > 1 else 'target'}")
+
+        self.check_remote_hits()
+
+        if p.health > 0 and self.env.collides(p.x, p.y, p.z):
+            p.health = 0
+        if was_alive and p.health <= 0:
+            self.on_player_death()
+
+        for b in p.bullets:
+            if b.pop('just_fired', False):
+                self.net.send({'type': 'bullet', 'player_id': self.player_id, 'x': b['x'], 'y': b['y'], 'z': b['z'],
+                               'yaw': b['yaw'], 'pitch': b['pitch']})
+        self.update_remote()
+        if p.is_airborne:
+            self.has_flown = True
+
+        self.camera.update()
+        sound.set_engine_volume(0.12 + 0.18 * p.thrust_level)
+        if p.is_airborne:
+            sound.play_wind(0.0)
+            sound.set_wind_volume(min(1.0, p.velocity / p.v_max) * 0.8)
+        else:
+            sound.stop_wind()
+
+    def check_remote_hits(self):
+        p = self.player
+        for rp in self.remote.values():
+            g = rp['plane']
+            if g.health <= 0:
+                continue
+            for b in p.bullets:
+                if b['life'] > 0 and math.dist((b['x'], b['y'], b['z']), (g.x, g.y, g.z)) < HIT_RADIUS + 0.5:
+                    b['life'] = 0
+                    g.health -= b['damage']
+                    self.net.send({'type': 'hit', 'target_id': g.player_id, 'damage': b['damage'],
+                                   'attacker_name': self.player_name})
+        p.bullets = [b for b in p.bullets if b['life'] > 0]
+
+    def on_player_death(self):
+        sound.play_crash()
+        attacker, when = self.last_attacker
+        if attacker and time.time() - when < 8:
+            self.add_event(f"{attacker} shot down {self.player_name}")
+            self.net.send({'type': 'kill', 'killer_name': attacker, 'victim_name': self.player_name})
+        else:
+            text = f"{self.player_name} crashed"
+            self.add_event(text)
+            self.net.send({'type': 'event', 'text': text})
+        self.last_attacker = (None, 0.0)
+
+    # ------------------------------------------------------------------ 3D rendering
+    def render_world(self):
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
-        
         glMatrixMode(GL_PROJECTION)
         glLoadIdentity()
-        gluPerspective(45, (display[0] / display[1]), 0.1, 500.0)
-
+        gluPerspective(60, WIDTH / HEIGHT, 0.3, 600.0)
         glMatrixMode(GL_MODELVIEW)
         glLoadIdentity()
-        
-        camera.apply()
+
+        p = self.player
+        if self.state == STATE_MENU:
+            self.camera.apply_orbit((p.x, p.y, p.z), time.time())
+        else:
+            self.camera.apply()
 
         glEnable(GL_DEPTH_TEST)
-        skybox.draw([player.x, player.y, player.z])
-        game_environment.draw([player.x, player.y, player.z])
+        self.skybox.draw([p.x, p.y, p.z])
+        self.env.draw([p.x, p.y, p.z])
 
-        if camera.get_mode() != 'cockpit':
-            player.draw()
-            for d in dummies:
-                glPushMatrix()
-                glTranslatef(d.x, d.y + 3.5, d.z)
-                draw_health_bar(-30, 0, 60, 8, d.health)
-                glPopMatrix()
-                d.draw()
-            # AI plane health bar
+        if self.state == STATE_MENU or self.camera.get_mode() != 'cockpit':
+            p.draw()
+        else:
+            p.draw_bullets()
+        for d in self.drones:
+            d.draw()
+        for rp in self.remote.values():
+            rp['plane'].draw()
+
+        glDisable(GL_LIGHTING)
+        glColor3f(1.0, 0.75, 0.25)
+        for b in self.remote_bullets:
             glPushMatrix()
-            glTranslatef(ai_plane.x, ai_plane.y + 3.5, ai_plane.z)
-            draw_health_bar(-30, 0, 60, 8, ai_plane.health)
+            glTranslatef(b['x'], b['y'], b['z'])
+            glRotatef(-b['yaw'], 0, 1, 0)
+            glRotatef(b['pitch'], 1, 0, 0)
+            glScalef(0.12, 0.12, 2.2)
+            draw_cube()
             glPopMatrix()
-            ai_plane.draw()
+        glEnable(GL_LIGHTING)
 
-        # Draw other players
-        for op in other_players.values():
-            if op['health'] <= 0:
+    def collect_labels(self):
+        """Project nameplates/health bars while the 3D matrices are still active."""
+        labels = []
+        p = self.player
+        for d in self.drones:
+            if d.health > 0:
+                labels.append(('drone', d, d.x, d.y + 4.5, d.z))
+        for rp in self.remote.values():
+            g = rp['plane']
+            if g.health > 0:
+                labels.append(('pilot', rp, g.x, g.y + 4.5, g.z))
+        out = []
+        for kind, obj, x, y, z in labels:
+            dist = math.dist((p.x, p.y, p.z), (x, y, z))
+            if dist > 420:
                 continue
-            glPushMatrix()
-            glTranslatef(op['x'], op['y'], op['z'])
-            glRotatef(op['yaw'], 0, 1, 0)
-            glRotatef(op['roll'], 0, 0, 1)
-            glRotatef(op['pitch'], 1, 0, 0)
-            glColor3f(0.3, 1.0, 0.3)
-            glScalef(1.0, 0.2, 5.0)
-            draw_cube()
-            glPopMatrix()
-            # Draw name above
-            glPushMatrix()
-            glTranslatef(op['x'], op['y'] + 2.5, op['z'])
-            draw_text(-30, 0, op['name'], font_size=18)
-            glPopMatrix()
+            pos = world_to_screen(x, y, z)
+            if pos:
+                out.append((kind, obj, pos, dist))
+        yaw, pitch = math.radians(p.yaw), math.radians(p.pitch)
+        ahead = world_to_screen(p.x + 150 * math.sin(yaw) * math.cos(pitch), p.y + 150 * math.sin(pitch),
+                                p.z - 150 * math.cos(yaw) * math.cos(pitch))
+        return out, ahead
 
-        # Multiplayer bullet firing
-        if player.bullets:
-            for bullet in player.bullets:
-                if bullet.get('just_fired', True):
-                    bullet['just_fired'] = False
-                    msg = json.dumps({'type': 'bullet', 'player_id': player_id, 'x': bullet['x'], 'y': bullet['y'], 'z': bullet['z'], 'yaw': bullet['yaw'], 'pitch': bullet['pitch']})
-                    outgoing_messages.put(msg)
-        
-        # Render remote bullets
-        for b in remote_bullets:
-            glPushMatrix()
-            glColor3f(1.0, 0.8, 0.2)
-            glTranslatef(b['x'] - player.x, b['y'] - player.y, b['z'] - player.z)
-            glScalef(0.12, 0.12, 1.0)
-            draw_cube()
-            glPopMatrix()
+    # ------------------------------------------------------------------ 2D rendering
+    def draw_gradient(self):
+        glBegin(GL_QUADS)
+        glColor4f(0.02, 0.04, 0.08, 0.80); glVertex2f(0, HEIGHT); glVertex2f(WIDTH, HEIGHT)
+        glColor4f(0.02, 0.04, 0.08, 0.15); glVertex2f(WIDTH, HEIGHT * 0.45); glVertex2f(0, HEIGHT * 0.45)
+        glColor4f(0.02, 0.04, 0.08, 0.15); glVertex2f(0, HEIGHT * 0.45); glVertex2f(WIDTH, HEIGHT * 0.45)
+        glColor4f(0.02, 0.04, 0.08, 0.85); glVertex2f(WIDTH, 0); glVertex2f(0, 0)
+        glEnd()
 
-        # --- 2D Drawing (HUD) ---
-        glMatrixMode(GL_PROJECTION)
-        glLoadIdentity()
-        gluOrtho2D(0, display[0], 0, display[1])
-        glMatrixMode(GL_MODELVIEW)
-        glLoadIdentity()
-        glDisable(GL_DEPTH_TEST)
-        
-        # Health bar (top left)
-        draw_rounded_box(20, display[1] - 90, 200, 85)
-        draw_health_bar(30, display[1] - 75, 180, 20, player.health)
-        draw_text(30, display[1] - 30, f"Health: {player.health}", font_size=22)
-        shown_name = player_name[:14] + ("..." if len(player_name) > 14 else "")
-        draw_text(30, display[1] - 45, f"Pilot: {shown_name}", font_size=16)
-        # Score (top center)
-        draw_text(display[0]//2 - 30, display[1] - 55, f"Score: {score}", font_size=28)
-        
-        # Minimap (bottom right) and Chat (bottom left)
-        draw_minimap(player, dummies, ai_plane, other_players, display)
-        draw_chat_ui(display, chat_messages, chat_input, chat_active)
+    def draw_menu(self):
+        self.hit_rects = {}
+        self.draw_gradient()
+        cx = WIDTH / 2
+        draw_text(cx, 672, "MULTIPLAYER FLIGHT SIMULATOR", 70, color=(255, 255, 255), anchor='center', bold=True)
+        draw_text(cx, 636, "Take off, dogfight your friends, shoot down the targets", 26, color=TEXT_ACCENT, anchor='center')
 
-        # Throttle (bottom right)
-        draw_rounded_box(display[0] - 110, 40, 80, 240)
-        draw_throttle(display[0] - 95, 55, 30, 200, player.thrust_level)
-        # Plane stats (bottom left)
-        draw_rounded_box(20, 20, 270, 120)
-        draw_text(30, 120, f"Plane: {PLANE_OPTIONS[selected_plane_idx]['name']}", font_size=20)
-        draw_text(30, 100, f"Speed: {player.max_speed_knots} kts  Alt: {player.max_altitude_ft} ft  Firepower: {player.firepower}", font_size=16)
-        altitude = player.y * 3.28084
-        airspeed = player.velocity * 120
-        draw_text(30, 80, f"Altitude: {altitude:.2f} ft", font_size=16)
-        draw_text(30, 60, f"Airspeed: {airspeed:.2f} kts", font_size=16)
-        # Distance indicator (from origin)
-        distance = ((player.x ** 2 + player.y ** 2 + player.z ** 2) ** 0.5)
-        draw_text(30, 40, f"Distance from origin: {distance:.1f} m", font_size=16)
-        # Vibe message (bottom center)
-        
-        # Fuel Gauge (next to plane stats)
-        draw_fuel_gauge(300, 20, 150, 40, player.fuel)
+        px, py, pw, ph = 250, 168, 700, 440
+        draw_rounded_box(px, py, pw, ph, radius=18, color=(0.03, 0.06, 0.1, 0.80))
 
-        # Low Fuel Warning
-        if player.fuel < 20:
-            pulse = abs(math.sin(pygame.time.get_ticks() * 0.005))
-            warn_color = (1.0, 0.2, 0.2, pulse * 0.8)
-            draw_rounded_box(display[0]//2 - 100, 150, 200, 40, color=warn_color)
-            draw_text(display[0]//2 - 50, 162, "LOW FUEL", font_size=24)
-
-        # Camera mode and FPS (bottom right, above throttle)
-        draw_rounded_box(display[0] - 220, 300, 200, 54)
-        camera_mode_text = f"View: {camera.get_mode().title()}"
-        draw_text(display[0] - 210, 340, camera_mode_text, font_size=16)
-        fps = clock.get_fps()
-        fps_text = f"FPS: {int(fps)}"
-        draw_text(display[0] - 210, 320, fps_text, font_size=16)
-        # Show ground movement instructions when on ground (center bottom)
-        
-        if game_state == GAME_STATE_PAUSED:
-            draw_pause_menu(display, pause_focus)
-
-        if game_state == GAME_STATE_SETTINGS:
-            # Settings screen must be drawn last to be on top
-            glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT) # Clear screen for settings
-            glMatrixMode(GL_PROJECTION)
-            glLoadIdentity()
-            gluOrtho2D(0, display[0], 0, display[1])
-            glMatrixMode(GL_MODELVIEW)
-            glLoadIdentity()
-            glDisable(GL_DEPTH_TEST)
-            # Settings box
-            box_w, box_h = 500, 420
-            box_x, box_y = display[0]//2 - box_w//2, display[1]//2 - box_h//2
-            draw_rounded_box(box_x, box_y, box_w, box_h, color=(0.12,0.12,0.12,0.95))
-            draw_text(box_x+30, box_y+box_h-60, 'Multiplayer Flight Simulator', font_size=36)
-            # Callsign
-            draw_text(box_x+30, box_y+box_h-110, 'Callsign:', font_size=22)
-            draw_rounded_box(box_x+160, box_y+box_h-120, 220, 36, color=(0.2,0.2,0.2,0.8))
-            draw_text(box_x+170, box_y+box_h-110, settings['callsign'] + ('_' if settings_focus==0 else ''), font_size=22)
-            # Server IP
-            draw_text(box_x+30, box_y+box_h-170, 'Server IP:', font_size=22)
-            draw_rounded_box(box_x+160, box_y+box_h-180, 220, 36, color=(0.2,0.2,0.2,0.8))
-            draw_text(box_x+170, box_y+box_h-170, settings['server_ip'] + ('_' if settings_focus==1 else ''), font_size=22)
-            # Plane selection
-            draw_text(box_x+30, box_y+box_h-230, 'Plane:', font_size=22)
-            for i, plane in enumerate(PLANE_OPTIONS):
-                y = box_y+box_h-250 - i*40
-                color = (255,255,0,255) if i == settings['plane_idx'] and settings_focus==2 else (200,200,200,255)
-                draw_text(box_x+170, y, plane['name'], font_size=22)
-                stats = f"Speed: {plane['max_speed']}kts Alt: {plane['max_altitude']}ft Firepower: {plane['firepower']}"
-                draw_text(box_x+320, y, stats, font_size=16)
-            # Start button
-            btn_color = (0.3,0.7,0.3,0.9) if settings_focus==3 else (0.2,0.2,0.2,0.8)
-            draw_rounded_box(box_x+box_w//2-70, box_y+40, 140, 44, color=btn_color)
-            draw_text(box_x+box_w//2-30, box_y+55, 'Start', font_size=26)
-            # Error
-            if settings_error:
-                draw_text(box_x+30, box_y+20, settings_error, font_size=18)
-            # Network status / error message
-            if network_status and network_status != "Connected":
-                draw_text(box_x+30, box_y+10, f"Status: {network_status}", font_size=18)
-            pygame.display.flip()
-            clock.tick(60)
-            continue
-
-        if scoreboard_active:
-            draw_scoreboard(other_players, display, score, player)
-
-        # Update event feed timers
-        for event_id, timer in list(event_feed_timers.items()):
-            new_timer = timer - (1/60.0)
-            if new_timer <= 0:
-                del event_feed_timers[event_id]
+        def field(name, label, value, fx, fy, fw, focused, placeholder=''):
+            draw_text(fx, fy + 48, label, 19, color=TEXT_DIM)
+            draw_rounded_box(fx, fy, fw, 42, radius=8, color=(1, 1, 1, 0.07 if not focused else 0.12),
+                             border=(*ACCENT, 0.95) if focused else (1, 1, 1, 0.15))
+            caret = '|' if focused and int(time.time() * 2) % 2 == 0 else ''
+            if value or focused:
+                draw_text(fx + 14, fy + 12, value + caret, 26)
             else:
-                event_feed_timers[event_id] = new_timer
+                draw_text(fx + 14, fy + 12, placeholder, 26, color=TEXT_DIM)
+            self.hit_rects[name] = (fx, fy, fw, 42)
 
-        # Draw event feed
-        draw_event_feed(display)
+        field('callsign', 'CALLSIGN', self.settings['callsign'], px + 30, py + ph - 90, 300, self.focus == 0)
+        field('server', 'SERVER IP  (leave blank to play solo)', self.settings['server_ip'], px + 370, py + ph - 90, 300,
+              self.focus == 1, 'solo play')
 
+        draw_text(px + 30, py + ph - 138, 'AIRCRAFT', 19, color=TEXT_DIM)
+        cw, ch, gap = 200, 168, 20
+        for i, opt in enumerate(PLANE_OPTIONS):
+            x = px + 30 + i * (cw + gap)
+            y = py + ph - 148 - ch
+            selected = i == self.settings['plane_idx']
+            border = (*ACCENT, 1.0) if selected else (1, 1, 1, 0.15)
+            fill = (0.1, 0.25, 0.35, 0.65) if selected else (1, 1, 1, 0.05)
+            draw_rounded_box(x, y, cw, ch, radius=12, color=fill, border=border)
+            if selected and self.focus == 2:
+                draw_rounded_box(x - 3, y - 3, cw + 6, ch + 6, radius=14, color=(0, 0, 0, 0), border=(*ACCENT, 0.5))
+            c = opt['color']
+            draw_rounded_box(x + 14, y + ch - 44, 22, 22, radius=6, color=(*c, 1.0), border=None)
+            draw_text(x + 46, y + ch - 41, opt['name'], 30, bold=True)
+            for row, (label, ratio) in enumerate([('SPEED', opt['max_speed'] / 1500), ('CEILING', opt['max_altitude'] / 50000),
+                                                  ('FIREPOWER', opt['firepower'] / 5)]):
+                ry = y + ch - 76 - row * 34
+                draw_text(x + 14, ry + 8, label, 17, color=TEXT_DIM)
+                draw_bar(x + 14, ry, cw - 28, 7, ratio, ACCENT if selected else (0.55, 0.65, 0.75))
+            self.hit_rects[f'plane{i}'] = (x, y, cw, ch)
+
+        bw, bh = 280, 54
+        bx, by = WIDTH / 2 - bw / 2, py + 52
+        focused = self.focus == 3
+        draw_rounded_box(bx, by, bw, bh, radius=12, color=(0.1, 0.55, 0.85, 0.95) if focused else (0.08, 0.38, 0.6, 0.85),
+                         border=(1, 1, 1, 0.5) if focused else (1, 1, 1, 0.2))
+        draw_text(WIDTH / 2, by + 17, "START FLIGHT", 32, anchor='center', bold=True)
+        self.hit_rects['start'] = (bx, by, bw, bh)
+
+        if self.menu_error:
+            draw_text(WIDTH / 2, by + bh + 12, self.menu_error, 22, color=BAD, anchor='center')
+        draw_text(WIDTH / 2, py + 20, "TAB / Up / Down: change field     Left / Right: choose aircraft     ENTER: continue",
+                  18, color=TEXT_DIM, anchor='center')
+
+        draw_text(WIDTH / 2, 84, "W / S  throttle      Up / Down  pitch      Left / Right  bank and steer      SPACE  fire",
+                  21, color=TEXT, anchor='center')
+        draw_text(WIDTH / 2, 56, "C  camera      T  chat      TAB  scoreboard      ESC  pause",
+                  21, color=TEXT, anchor='center')
+        draw_text(WIDTH / 2, 28, "Take off: full throttle (W), then pull back (Down arrow) once you pick up speed.",
+                  19, color=TEXT_DIM, anchor='center')
+
+    def draw_radar(self):
+        p = self.player
+        R = 82
+        cx, cy = WIDTH - 118, 128
+        draw_rounded_box(cx - R - 14, cy - R - 14, 2 * R + 28, 2 * R + 28, radius=18)
+        glColor4f(0.05, 0.16, 0.12, 0.85)
+        draw_circle(cx, cy, R, 64, filled=True)
+        glColor4f(0.3, 0.85, 0.5, 0.35)
+        glLineWidth(1.2)
+        for f in (0.33, 0.66, 1.0):
+            draw_circle(cx, cy, R * f, 48)
+        glBegin(GL_LINES)
+        glVertex2f(cx - R, cy); glVertex2f(cx + R, cy)
+        glVertex2f(cx, cy - R); glVertex2f(cx, cy + R)
+        glEnd()
+
+        yaw = math.radians(p.yaw)
+        fx, fz = math.sin(yaw), -math.cos(yaw)
+        rx, rz = math.cos(yaw), math.sin(yaw)
+
+        def blip(wx, wz, color, size):
+            dx, dz = wx - p.x, wz - p.z
+            sx, sy = (dx * rx + dz * rz), (dx * fx + dz * fz)
+            dist = math.hypot(sx, sy)
+            edge = dist > RADAR_RANGE
+            k = R / max(dist, 1e-6) if edge else R / RADAR_RANGE
+            glColor4f(*color[:3], 0.45 if edge else 1.0)
+            glPointSize(size - (2 if edge else 0))
+            glBegin(GL_POINTS)
+            glVertex2f(cx + sx * k, cy + sy * k)
+            glEnd()
+
+        glEnable(GL_POINT_SMOOTH)
+        for r in self.env.runways:
+            blip(r[0][0], r[0][2], (0.7, 0.7, 0.75), 6)
+        for d in self.drones:
+            if d.health > 0:
+                blip(d.x, d.z, (1.0, 0.3, 0.3) if d.reward > 1 else (0.3, 0.65, 1.0), 8)
+        for rp in self.remote.values():
+            if rp['plane'].health > 0:
+                blip(rp['plane'].x, rp['plane'].z, (0.3, 1.0, 0.5), 9)
+
+        glColor3f(1.0, 0.95, 0.3)
+        glBegin(GL_TRIANGLES)
+        glVertex2f(cx, cy + 9); glVertex2f(cx - 6, cy - 6); glVertex2f(cx + 6, cy - 6)
+        glEnd()
+        nx, ny = -math.sin(yaw), math.cos(yaw)
+        draw_text(cx + nx * (R - 10), cy + ny * (R - 10), 'N', 18, color=(255, 120, 120), anchor='center', valign='middle')
+
+    def draw_hud(self, labels, ahead):
+        p = self.player
+        t = time.time()
+
+        for kind, obj, (sx, sy), dist in labels:
+            alpha = max(0.25, 1.0 - dist / 500)
+            if kind == 'drone':
+                draw_health_bar(sx - 26, sy, 52, 6, obj.health)
+                draw_text(sx, sy + 9, 'BANDIT' if obj.reward > 1 else 'TARGET', 15,
+                          color=(255, 110, 110) if obj.reward > 1 else (140, 190, 255), anchor='center', alpha=alpha)
+            else:
+                plane = obj['plane']
+                draw_health_bar(sx - 30, sy, 60, 6, plane.health)
+                draw_text(sx, sy + 9, obj['name'], 20, color=(120, 255, 160), anchor='center', alpha=alpha)
+
+        if ahead and p.health > 0:
+            draw_reticle(*ahead)
+
+        # pilot card
+        draw_rounded_box(20, HEIGHT - 94, 270, 74)
+        draw_text(36, HEIGHT - 52, self.player_name, 26, bold=True)
+        draw_text(36, HEIGHT - 72, 'HULL', 15, color=TEXT_DIM)
+        draw_health_bar(76, HEIGHT - 70, 196, 10, p.health)
+        draw_text(274, HEIGHT - 52, f"{max(0, int(p.health))}", 22, color=health_color(p.health / 100), anchor='right')
+
+        # score
+        draw_rounded_box(WIDTH / 2 - 75, HEIGHT - 70, 150, 50, radius=14)
+        draw_text(WIDTH / 2, HEIGHT - 38, f"{self.score}", 36, anchor='center', bold=True)
+        draw_text(WIDTH / 2, HEIGHT - 58, 'SCORE', 15, color=TEXT_DIM, anchor='center')
+
+        # network + view
+        draw_rounded_box(WIDTH - 250, HEIGHT - 76, 230, 56)
+        online = self.net.connected
+        glColor4f(*(GOOD if online else WARN), 1.0)
+        draw_circle(WIDTH - 232, HEIGHT - 40, 5, 16, filled=True)
+        status = f"ONLINE  -  {len(self.remote) + 1} pilot{'s' if self.remote else ''}" if online else self.net.status
+        draw_text(WIDTH - 218, HEIGHT - 46, status[:30], 17, color=TEXT)
+        draw_text(WIDTH - 232, HEIGHT - 66, f"{int(self.clock.get_fps())} FPS   -   {self.camera.get_mode().title()} view", 16, color=TEXT_DIM)
+
+        # event feed
+        y = HEIGHT - 108
+        for text, born in reversed(self.events):
+            age = t - born
+            if age > 7:
+                continue
+            draw_text(WIDTH - 24, y, text, 21, anchor='right', alpha=max(0.0, min(1.0, 7 - age)))
+            y -= 24
+
+        # flight data
+        draw_rounded_box(20, 20, 330, 132)
+        draw_text(38, 126, 'AIRSPEED', 15, color=TEXT_DIM)
+        draw_text(38, 94, f"{int(p.airspeed_knots)}", 44, bold=True)
+        draw_text(38 + text_width(f"{int(p.airspeed_knots)}", 44, True) + 6, 98, 'KT', 18, color=TEXT_DIM)
+        draw_text(196, 126, 'ALTITUDE', 15, color=TEXT_DIM)
+        draw_text(196, 94, f"{int(p.altitude_ft):,}", 44, bold=True)
+        draw_text(196 + text_width(f"{int(p.altitude_ft):,}", 44, True) + 6, 98, 'FT', 18, color=TEXT_DIM)
+        draw_text(38, 62, f"HDG {int(p.yaw % 360):03d}", 20, color=TEXT_ACCENT)
+        draw_text(196, 62, self.plane_name(), 20, color=TEXT_ACCENT)
+        draw_text(38, 34, 'FUEL', 15, color=TEXT_DIM)
+        draw_bar(80, 32, 252, 9, p.fuel / 100, (*health_color(p.fuel / 100), 0.95))
+
+        # throttle
+        draw_rounded_box(WIDTH - 308, 40, 74, 180)
+        draw_text(WIDTH - 271, 198, f"{int(p.thrust_level * 100)}%", 18, anchor='center')
+        draw_throttle(WIDTH - 284, 56, 24, 130, p.thrust_level)
+        draw_text(WIDTH - 271, 46, 'THR', 14, color=TEXT_DIM, anchor='center')
+
+        self.draw_radar()
+        self.draw_chat()
+
+        # warnings and hints
+        pulse = abs(math.sin(t * 5))
+        if p.health > 0 and p.is_stalling:
+            draw_text(WIDTH / 2, HEIGHT * 0.66, 'STALL', 54, color=BAD, anchor='center', alpha=0.4 + 0.6 * pulse, bold=True)
+        if p.fuel < 20 and p.fuel > 0:
+            draw_text(WIDTH / 2, HEIGHT * 0.66 - 40, 'LOW FUEL', 28, color=WARN, anchor='center', alpha=0.4 + 0.6 * pulse)
+        elif p.fuel <= 0:
+            draw_text(WIDTH / 2, HEIGHT * 0.66 - 40, 'OUT OF FUEL', 28, color=BAD, anchor='center')
+        if p.health <= 0:
+            draw_text(WIDTH / 2, HEIGHT * 0.58, 'AIRCRAFT DESTROYED', 46, color=BAD, anchor='center', bold=True)
+            draw_text(WIDTH / 2, HEIGHT * 0.58 - 34, 'Respawning...', 24, color=TEXT, anchor='center')
+        elif not self.has_flown and not self.chat_active:
+            if p.thrust_level < 0.5:
+                msg = 'Hold W to open the throttle'
+            elif p.velocity < p.takeoff_speed:
+                msg = 'Build up speed, then pull back with the Down arrow'
+            else:
+                msg = 'Pull back (Down arrow) to take off!'
+            hint_w = text_width(msg, 24) + 40
+            draw_rounded_box(WIDTH / 2 - hint_w / 2, 160, hint_w, 40, radius=12)
+            draw_text(WIDTH / 2, 172, msg, 24, color=TEXT_ACCENT, anchor='center')
+
+    def plane_name(self):
+        return PLANE_OPTIONS[self.settings['plane_idx']]['name']
+
+    def draw_chat(self):
+        now = time.time()
+        lines = [m for m in self.chat if self.chat_active or now - m['t'] < 12][-7:]
+        if not lines and not self.chat_active:
+            return
+        x, y0 = 20, 170
+        h = 14 + 24 * len(lines)
+        draw_rounded_box(x, y0, 400, max(h, 30), color=(0.04, 0.07, 0.11, 0.55 if not self.chat_active else 0.8))
+        for i, m in enumerate(lines):
+            ly = y0 + 12 + (len(lines) - 1 - i) * 24
+            name_col = (255, 200, 90) if m['name'] == 'System' else TEXT_ACCENT
+            draw_text(x + 12, ly, f"{m['name']}:", 19, color=name_col)
+            draw_text(x + 18 + text_width(f"{m['name']}:", 19), ly, m['text'], 19)
+        if self.chat_active:
+            draw_rounded_box(x, y0 - 46, 400, 38, radius=10, color=(0.1, 0.14, 0.2, 0.92), border=(*ACCENT, 0.9))
+            caret = '|' if int(now * 2) % 2 == 0 else ''
+            draw_text(x + 12, y0 - 36, f"> {self.chat_input}{caret}", 22)
+
+    def draw_pause(self):
+        self.hit_rects = {}
+        glColor4f(0.02, 0.04, 0.08, 0.6)
+        glBegin(GL_QUADS)
+        glVertex2f(0, 0); glVertex2f(WIDTH, 0); glVertex2f(WIDTH, HEIGHT); glVertex2f(0, HEIGHT)
+        glEnd()
+        bw, bh = 440, 360
+        bx, by = WIDTH / 2 - bw / 2, HEIGHT / 2 - bh / 2
+        draw_rounded_box(bx, by, bw, bh, radius=18, color=(0.03, 0.06, 0.1, 0.92))
+        draw_text(WIDTH / 2, by + bh - 70, 'PAUSED', 56, anchor='center', bold=True)
+        for i, label in enumerate(['Resume', 'Restart Mission', 'Return to Hangar']):
+            y = by + bh - 150 - i * 62
+            focused = i == self.pause_focus
+            draw_rounded_box(bx + 50, y, bw - 100, 48, radius=10,
+                             color=(0.1, 0.5, 0.8, 0.9) if focused else (1, 1, 1, 0.07),
+                             border=(1, 1, 1, 0.45) if focused else (1, 1, 1, 0.12))
+            draw_text(WIDTH / 2, y + 15, label, 28, anchor='center')
+            self.hit_rects[f'pause{i}'] = (bx + 50, y, bw - 100, 48)
+        draw_text(WIDTH / 2, by + 24, 'Up / Down to choose, ENTER to confirm, ESC to resume', 17, color=TEXT_DIM, anchor='center')
+
+    def draw_scoreboard(self):
+        rows = [(self.player_name, self.score, self.player.deaths, True)]
+        rows += [(rp['name'], rp['msg'].get('score', 0), rp['msg'].get('deaths', 0), False) for rp in self.remote.values()]
+        rows.sort(key=lambda r: -r[1])
+        bw = 520
+        bh = 110 + 34 * len(rows)
+        bx, by = WIDTH / 2 - bw / 2, HEIGHT / 2 - bh / 2 + 40
+        draw_rounded_box(bx, by, bw, bh, radius=16, color=(0.03, 0.06, 0.1, 0.88))
+        draw_text(bx + 28, by + bh - 50, 'SCOREBOARD', 32, bold=True)
+        top = by + bh - 84
+        draw_text(bx + 28, top, 'PILOT', 17, color=TEXT_DIM)
+        draw_text(bx + 360, top, 'SCORE', 17, color=TEXT_DIM, anchor='right')
+        draw_text(bx + 470, top, 'DEATHS', 17, color=TEXT_DIM, anchor='right')
+        for i, (name, sc, deaths, me) in enumerate(rows):
+            y = top - 34 - i * 34
+            if me:
+                draw_rounded_box(bx + 14, y - 8, bw - 28, 32, radius=8, color=(*ACCENT, 0.15), border=None)
+            draw_text(bx + 28, y, name, 24, color=TEXT_ACCENT if me else TEXT)
+            draw_text(bx + 360, y, str(sc), 24, anchor='right')
+            draw_text(bx + 470, y, str(deaths), 24, anchor='right')
+
+    # ------------------------------------------------------------------ main loop
+    def render(self):
+        self.render_world()
+        labels, ahead = ([], None)
+        if self.state != STATE_MENU:
+            labels, ahead = self.collect_labels()
+        begin_2d(WIDTH, HEIGHT)
+        if self.state == STATE_MENU:
+            self.draw_menu()
+        else:
+            self.draw_hud(labels, ahead)
+            if pygame.key.get_pressed()[K_TAB]:
+                self.draw_scoreboard()
+            if self.state == STATE_PAUSED:
+                self.draw_pause()
+        end_2d()
         pygame.display.flip()
-        clock.tick(60)
 
-    # --- Shutdown ---
-    if network_thread:
-        network_thread.join()
-    pygame.quit()
-    sys.exit()
+    def run(self):
+        while self.running:
+            self.handle_events()
+            self.update()
+            self.render()
+            self.clock.tick(60)
+        self.net.stop()
+        sound.stop_all_sounds()
+        pygame.quit()
+
+
+def main():
+    Game().run()
+
 
 if __name__ == '__main__':
-    while True:
-        main()
+    main()

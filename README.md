@@ -1,43 +1,49 @@
 # Multiplayer Flight Simulator
 
-A simple, fun, multiplayer flight simulator built with Python, PyOpenGL, and Pygame. Inspired by fly.pieter.com, this project features:
-- A modern, polished UI
-- Multiplayer dogfights
-- Multiple plane types with unique stats
-- AI planes for target practice
+A simple, fun, multiplayer flight simulator built with Python, PyOpenGL, and Pygame. Features:
+- Take off from a runway, fly over snow-capped mountains and forests
+- Multiplayer dogfights over TCP (or play solo, no server needed)
+- Three planes with different speed, ceiling and firepower
+- Patrolling target drones and a faster "bandit" to shoot down
+- Radar, nameplates, health bars, chat and scoreboard
 
 ## How to Run
 
 ### 1. Install Dependencies
-You'll need Python 3 and the libraries listed in `requirements.txt`. Install them with:
+Python 3.10+ is recommended.
 ```bash
+python3 -m venv .venv
+source .venv/bin/activate        # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 ```
 
-### 2. Start the Server
-On the machine that will host the game (or on your local machine for solo play), run the server:
+### 2. (Optional) Start the Server
+Only needed for multiplayer. Run it on the machine that hosts the game:
 ```bash
 python3 server.py
 ```
-The server will listen on port 50007. For internet play, you'll need to port-forward this port.
+It listens on port 50007. For internet play, forward that port.
 
-### 3. Run the Game Client
-Each player runs the main game:
+### 3. Run the Game
+Each player runs:
 ```bash
 python3 main.py
 ```
-- In the settings screen, enter a callsign and the server's IP address.
-- Select a plane and click "Start".
+- Enter a callsign, choose an aircraft, and press **Start Flight** (keyboard or mouse).
+- Server IP: enter the host's address for multiplayer, or clear the field to play solo.
+  If the server can't be reached the game simply continues in solo mode.
 
-## Gameplay Controls
-- **W/S**: Throttle
-- **A/D**: Turn (on ground)
-- **Arrow Keys**: Pitch and Roll (in air)
+## Flying
+1. Hold **W** to open the throttle and roll down the runway.
+2. Once you have speed, pull back with the **Down arrow** to take off.
+3. Keep your speed up: climbing bleeds speed, and below stall speed the nose drops.
+
+## Controls
+- **W / S**: Throttle up / down
+- **Up / Down arrows**: Pitch (Down = nose up)
+- **Left / Right arrows**: Bank and turn (steer on the ground)
 - **SPACE**: Fire
-- **C**: Cycle Camera
-- **T**: Open Chat
-- **ESC**: Pause/Resume
-- **R (while paused)**: Restart game
-
----
-Built with the help of an AI assistant. 
+- **C**: Cycle camera (chase, cockpit, tail)
+- **T**: Chat (ENTER sends, ESC cancels)
+- **TAB (hold)**: Scoreboard
+- **ESC**: Pause menu (resume, restart, return to hangar)

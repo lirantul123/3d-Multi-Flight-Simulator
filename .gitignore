@@ -107,3 +107,6 @@ Thumbs.db
 
 # Sound assets
 assets/sounds/*.wav 
+# Virtual environments
+venv/
+.venv/
